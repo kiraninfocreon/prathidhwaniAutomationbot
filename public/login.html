@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Sign in · Job Broadcaster</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+    <div class="login-wrap">
+        <form class="card login-card" id="loginForm" autocomplete="on">
+            <h3>Sign in</h3>
+            <p class="help-text">Enter your dashboard username and password to continue.</p>
+            <label for="username">Username</label>
+            <input type="text" id="username" name="username" placeholder="Username" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus required />
+            <label for="password" style="margin-top:10px;display:block;">Password</label>
+            <input type="password" id="password" name="password" placeholder="Password" autocomplete="current-password" required />
+            <button class="btn btn-primary" id="btnLogin" type="submit" style="width:100%;margin-top:14px;">Sign in</button>
+            <p id="err" style="color:var(--danger); font-size:13px; margin:10px 0 0; display:none;"></p>
+        </form>
+    </div>
+    <script>
+        async function doLogin(e) {
+            e.preventDefault();
+            const btn = document.getElementById('btnLogin');
+            const err = document.getElementById('err');
+            err.style.display = 'none';
+            btn.disabled = true;
+            try {
+                const res = await fetch('/api/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        username: document.getElementById('username').value,
+                        password: document.getElementById('password').value
+                    })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok) {
+                    window.location.href = '/';
+                    return;
+                }
+                err.textContent = data.error || 'Login failed';
+                err.style.display = 'block';
+            } catch (_) {
+                err.textContent = 'Could not reach the server. Try again.';
+                err.style.display = 'block';
+            } finally {
+                btn.disabled = false;
+            }
+        }
+        document.getElementById('loginForm').addEventListener('submit', doLogin);
+    </script>
+</body>
+</html>

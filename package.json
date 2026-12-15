@@ -1,0 +1,27 @@
+{
+  "name": "prathidhwani-wa-job-bot",
+  "version": "1.0.0",
+  "description": "Prathidhwani WhatsApp Job Broadcast Bot - frontend controlled, DigitalOcean Droplet ready",
+  "main": "server/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js",
+    "test": "node test/verify_wa_connection.js && node test/verify_wa_paircode.js && node test/verify_security_ops.js && node test/verify_push_delivery.js && node test/verify_push_ingest.js && node test/run_local_tests.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.20",
+    "axios": "^1.14.0",
+    "dotenv": "^17.4.0",
+    "express": "^4.19.2",
+    "form-data": "^4.0.0",
+    "multer": "^2.0.1",
+    "node-cron": "^3.0.3",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
