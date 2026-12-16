@@ -15,6 +15,7 @@ const assert = require('assert');
 const Module = require('module');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'push-delivery-'));
+process.env.WA_VERSION_AUTOREFRESH = '0'; // offline test: no network version lookups
 process.env.PERSIST_DIR = tmp;
 process.env.TZ = 'Asia/Kolkata';
 

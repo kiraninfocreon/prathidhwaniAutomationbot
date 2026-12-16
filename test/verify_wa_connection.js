@@ -14,6 +14,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-e2e-'));
+process.env.WA_VERSION_AUTOREFRESH = '0'; // offline test: no network version lookups
 process.env.PERSIST_DIR = TMP;
 process.env.WA_WATCHDOG_INTERVAL_MS = '60';
 

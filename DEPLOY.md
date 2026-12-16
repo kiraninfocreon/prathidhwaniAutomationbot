@@ -261,3 +261,13 @@ token) versus a specific chat ID failing (bot removed from that group).
 - LinkedIn/Facebook (if connected): use "Send test post" on each tab, confirm
   it shows up on the Page/profile, and confirm the admin summary line for
   that platform reads "Posted ✅".
+
+## QR code shows "Connection Failure, code 405"
+WhatsApp refuses clients that announce an old "WhatsApp Web version". The bot now keeps that version current by itself
+(`server/waVersion.js`): it looks it up from web.whatsapp.com and Baileys' GitHub list at start-up and every 6 hours, remembers
+the last good one in `data/wa_version.json`, and when WhatsApp answers 405 it fetches the current version and retries the QR up to 3 times.
+
+If it still fails, the server probably cannot reach `web.whatsapp.com` / `raw.githubusercontent.com`
+(`curl -sI https://web.whatsapp.com/sw.js` from the server). As a manual fix put the current number in the bot's `.env`:
+`WA_VERSION=2,3000,<latest number>` (see https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/baileys-version.json) and `pm2 restart prathidhwani-wa-bot --update-env`.
+Tip: start the bot from the project's config - `pm2 start ecosystem.config.js` - so it runs as a single fork process (a pm2 "cluster" process can make two copies fight over one WhatsApp session).

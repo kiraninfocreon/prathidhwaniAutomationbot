@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "node server/index.js",
-    "test": "node test/verify_wa_connection.js && node test/verify_wa_paircode.js && node test/verify_security_ops.js && node test/verify_push_delivery.js && node test/verify_push_ingest.js && node test/run_local_tests.js"
+    "test": "node test/verify_wa_connection.js && node test/verify_wa_version.js && node test/verify_wa_paircode.js && node test/verify_security_ops.js && node test/verify_push_delivery.js && node test/verify_push_ingest.js && node test/run_local_tests.js"
   },
   "license": "ISC",
   "dependencies": {

@@ -51,7 +51,6 @@ const {
     default: makeWASocket,
     useMultiFileAuthState,
     makeCacheableSignalKeyStore,
-    fetchLatestBaileysVersion,
     DisconnectReason
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
@@ -60,11 +59,13 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const logger = require('./logger');
+const waVersion = require('./waVersion');
 const store = require('./store');
 
 // Baileys' multi-file credential store. Lives under store.DATA_DIR, which is
 // OUTSIDE the project folder so it survives redeploys.
 const AUTH_DIR = path.join(store.DATA_DIR, 'baileys_auth');
+waVersion.init(store.DATA_DIR);
 // Rolling snapshot of a HEALTHY (connected) auth folder, used only to repair
 // a torn creds.json. It is never used to resurrect a folder that is simply
 // missing — a missing folder means someone cleared it on purpose.
@@ -152,8 +153,9 @@ let pairingRetries = 0;
 let qrCount = 0;
 let lastQrRaw = null;
 let lastDiscoveryAttempt = 0;
-let versionOverride = null; // set only after WhatsApp rejects the bundled version (405)
-let versionRefreshedAt = 0;
+let versionTimer = null;
+let versionRetries = 0; // automatic "WhatsApp wants a newer client version (405)" retries for the current QR attempt
+const VERSION_RETRY_MAX = 3;
 
 // Serialised, never-overlapping credential writes (see creds.update below).
 let credsChain = Promise.resolve();
@@ -415,23 +417,6 @@ function dropCurrentSocket() {
 }
 
 // ───────────────────────── opening a socket ─────────────────────────
-async function maybeRefreshVersion() {
-    // Only after WhatsApp itself said "client too old" (405). Everything else
-    // uses Baileys' bundled, tested version. Rate-limited to once / 10 min.
-    if (Date.now() - versionRefreshedAt < 10 * 60 * 1000) return;
-    versionRefreshedAt = Date.now();
-    try {
-        const res = await Promise.race([
-            fetchLatestBaileysVersion(),
-            sleep(8000).then(() => null)
-        ]);
-        if (res && Array.isArray(res.version) && res.isLatest !== false) {
-            versionOverride = res.version;
-            logger.info(`🆕 Using WhatsApp Web version ${res.version.join('.')} after a version rejection`);
-        }
-    } catch (_) { /* keep bundled */ }
-}
-
 // Opens a socket for `mode`. MUST run inside exclusive().
 async function openSocket(mode) {
     dropCurrentSocket();
@@ -456,7 +441,9 @@ async function openSocket(mode) {
         cachedGroupMetadata,
         getMessage
     };
-    if (versionOverride) config.version = versionOverride;
+    // Never rely on the version number bundled inside Baileys: it goes stale and WhatsApp then answers
+    // 405 "Connection Failure" to every QR/pairing attempt. See server/waVersion.js.
+    config.version = waVersion.bestKnown();
 
     const s = makeWASocket(config);
     sock = s;
@@ -599,6 +586,7 @@ function wireEvents(s, saveCreds, mode) {
         }
 
         if (qr) {
+            versionRetries = 0;
             if (mode !== 'link') {
                 // A linked session being offered a QR means WhatsApp no longer
                 // recognises these credentials. Don't loop — stop and wait.
@@ -723,6 +711,28 @@ function handleClose(s, mode, lastDisconnect) {
             }).catch(err => logger.error('Post-link reopen failed', err.message));
             return;
         }
+        // WhatsApp answered 405: it refuses the app version we announced. Fetch the current version and
+        // try again by itself (up to VERSION_RETRY_MAX times) instead of leaving the user with an error.
+        if (code === 405 && versionRetries < VERSION_RETRY_MAX) {
+            versionRetries++;
+            const attempt = versionRetries;
+            lastQrRaw = null;
+            qrCount = 0;
+            logger.warn(`WhatsApp rejected the client version (405) - updating it and retrying (${attempt}/${VERSION_RETRY_MAX})`);
+            setPhase(PHASE.STARTING, `WhatsApp asked for a newer app version - updating it and retrying (${attempt}/${VERSION_RETRY_MAX})…`, { lastError: null });
+            exclusive(async () => {
+                if (shuttingDown || sock) return;
+                await waVersion.refresh({ force: true });
+                await new Promise(r => setTimeout(r, attempt * 800));
+                if (shuttingDown || sock) return;
+                await openSocket('link');
+                armQrBackstop();
+            }).catch(err => {
+                dropCurrentSocket();
+                setPhase(PHASE.IDLE, `Could not start the WhatsApp session: ${err.message}. Click “Generate QR code” to try again.`, { lastError: err.message });
+            });
+            return;
+        }
         // Nobody scanned in time, or WhatsApp could not be reached. Do NOT start
         // another socket: wait for the user to ask for a new QR.
         const hadQr = qrCount > 0;
@@ -733,7 +743,9 @@ function handleClose(s, mode, lastDisconnect) {
             PHASE.IDLE,
             expired
                 ? 'The QR code expired before it was scanned. Click “Generate QR code” for a new one.'
-                : `Could not reach WhatsApp to get a QR code (${why}). Check the server’s internet connection, then click “Generate QR code”.`,
+                : (code === 405
+                    ? `WhatsApp keeps rejecting this server's app version (code 405) and the current version could not be downloaded. Make sure the server can reach web.whatsapp.com and raw.githubusercontent.com, or set WA_VERSION=2,3000,<latest number> in the bot's .env and restart. Then click “Generate QR code”.`
+                    : `Could not reach WhatsApp to get a QR code (${why}). Check the server’s internet connection, then click “Generate QR code”.`),
             { lastError: expired ? null : why }
         );
         return;
@@ -780,7 +792,7 @@ function handleClose(s, mode, lastDisconnect) {
 
     if (code === 405) {
         // "Client too old" style rejection → try a current WA Web version once.
-        maybeRefreshVersion().finally(() => scheduleReconnect({ reason: 'WhatsApp rejected the client version' }));
+        waVersion.refresh({ force: true }).finally(() => scheduleReconnect({ reason: 'WhatsApp rejected the client version' }));
         return;
     }
 
@@ -862,6 +874,12 @@ async function wipeSession({ logout = false } = {}) {
 
 // Boot / "retry now". Linked → connect. Not linked → stay idle (NO QR).
 function initialize() {
+    // Keep the announced WhatsApp Web version current: now (non-blocking) and every 6 hours.
+    waVersion.refresh({ maxAgeMs: 30 * 60 * 1000 }).catch(() => {});
+    if (!versionTimer) {
+        versionTimer = setInterval(() => waVersion.refresh({ force: true }).catch(() => {}), 6 * 3600 * 1000);
+        if (versionTimer.unref) versionTimer.unref();
+    }
     return exclusive(async () => {
         if (shuttingDown) return;
         if (sock && (state.phase === PHASE.CONNECTED || state.phase === PHASE.QR || state.phase === PHASE.PAIRING)) return;
@@ -875,6 +893,23 @@ function initialize() {
             setPhase(PHASE.IDLE, 'WhatsApp is not linked. Click “Generate QR code” to link a number.', { phoneNumber: null });
         }
     });
+}
+
+// If the pairing socket neither shows a QR nor closes, give up cleanly instead of spinning on "Requesting…" forever.
+function armQrBackstop() {
+    clearTimer('qr');
+    qrSessionTimer = unref(setTimeout(() => {
+        qrSessionTimer = null;
+        if (shuttingDown || sockMode !== 'link') return;
+        if (state.phase === PHASE.PAIRING || state.ready) return;
+        exclusive(async () => {
+            if (sockMode !== 'link' || state.phase === PHASE.PAIRING || state.ready) return;
+            dropCurrentSocket();
+            lastQrRaw = null;
+            qrCount = 0;
+            setPhase(PHASE.IDLE, state.linkMethod === 'code' ? 'The pairing code expired before it was entered. Request a new code or use the QR code.' : 'The QR code expired before it was scanned. Click “Generate QR code” for a new one.');
+        }).catch(() => {});
+    }, timings.QR_SESSION_MAX_MS));
 }
 
 // On-demand QR. Idempotent: a second click while a QR is already on screen
@@ -909,6 +944,8 @@ function startPairing({ clearCache = false, phone = null } = {}) {
         pairCodeAskedFor = null;
         lastQrRaw = null;
         qrCount = 0;
+        versionRetries = 0;
+        waVersion.refresh().catch(() => {}); // keep the announced version current (instant when fetched recently)
         setPhase(PHASE.STARTING, pairPhone ? 'Requesting a pairing code from WhatsApp…' : 'Requesting a QR code from WhatsApp…', {
             lastError: null, phoneNumber: null, linkMethod: pairPhone ? 'code' : 'qr'
         });
@@ -921,21 +958,7 @@ function startPairing({ clearCache = false, phone = null } = {}) {
             throw err;
         }
 
-        // Backstop: if the pairing socket neither shows a QR nor closes, give up
-        // cleanly instead of spinning on "Requesting…" forever.
-        clearTimer('qr');
-        qrSessionTimer = unref(setTimeout(() => {
-            qrSessionTimer = null;
-            if (shuttingDown || sockMode !== 'link') return;
-            if (state.phase === PHASE.PAIRING || state.ready) return;
-            exclusive(async () => {
-                if (sockMode !== 'link' || state.phase === PHASE.PAIRING || state.ready) return;
-                dropCurrentSocket();
-                lastQrRaw = null;
-                qrCount = 0;
-                setPhase(PHASE.IDLE, state.linkMethod === 'code' ? 'The pairing code expired before it was entered. Request a new code or use the QR code.' : 'The QR code expired before it was scanned. Click “Generate QR code” for a new one.');
-            }).catch(() => {});
-        }, timings.QR_SESSION_MAX_MS));
+        armQrBackstop();
 
         return getState();
     });
