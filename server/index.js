@@ -558,10 +558,19 @@ app.get('/api/preview/cached', (req, res) => {
     res.json(broadcast.getCached());
 });
 
-app.post('/api/send-now', async (req, res) => {
+// A broadcast takes minutes (the groups are spread out to look human), so this answers at once and the
+// dashboard follows the live progress from /api/state - holding the HTTP request open that long left the
+// button on "Sending..." (and could be cut by a proxy timeout) long after the bot had actually finished.
+app.post('/api/send-now', (req, res) => {
     try {
-        const result = await broadcast.sendJobsToGroups({ manual: true });
-        res.json(result);
+        if (broadcast.getStatus().isSending) return res.status(409).json({ error: 'A broadcast is already running.' });
+        const waiting = queue.getDeliverableJobs().length;
+        if (!waiting) return res.json({ status: 'no_jobs_skipped', waiting: 0 });
+        const wm = Number((req.body || {}).window_minutes);
+        const windowMs = Number.isFinite(wm) && wm >= 1 && wm <= 180 ? Math.round(wm * 60 * 1000) : null;
+        broadcast.sendJobsToGroups({ manual: true, ...(windowMs ? { windowMs } : {}) })
+            .catch(err => logger.error('❌ Manual send failed', err.message));
+        res.status(202).json({ status: 'started', started: true, waiting });
     } catch (err) {
         logger.error('❌ Manual send failed', err.message);
         res.status(500).json({ error: err.message });

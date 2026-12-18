@@ -4,6 +4,7 @@
 // never polls a jobs API.
 //
 //   POST /api/ingest/jobs   { action: "upsert" | "withdraw", jobs: [...], callback_url?: "https://…" }
+//                           (upsert may carry resend:true - an admin explicitly re-queues finished jobs)
 //   POST /api/ingest/ping   {}      (portal's "test connection")
 //   POST /api/ingest/status {}      connection health for the portal's admin panel
 //   POST /api/ingest/preview { jobs: [...] }   the exact WhatsApp/Telegram message(s) the bot would send
@@ -183,6 +184,22 @@ function destinationSummary() {
     };
 }
 
+// The next time a daily "HH:MM" job fires in `timeZone`, as an ISO string. (Works from the wall clock in that
+// zone, so it follows the same rule node-cron uses; a one-hour DST shift on the day itself is not modelled.)
+function nextRunAt(hhmm, timeZone, now = new Date()) {
+    try {
+        const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || ''));
+        if (!m) return null;
+        const parts = new Intl.DateTimeFormat('en-GB', { timeZone: timeZone || undefined, hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(now);
+        const get = (t) => Number((parts.find(p => p.type === t) || {}).value || 0);
+        const nowSec = (get('hour') % 24) * 3600 + get('minute') * 60 + get('second');
+        const target = Number(m[1]) * 3600 + Number(m[2]) * 60;
+        let delta = target - nowSec;
+        if (delta <= 0) delta += 24 * 3600;
+        return new Date(now.getTime() + delta * 1000).toISOString();
+    } catch (_) { return null; }
+}
+
 function statusPayload() {
     const wa = require('./whatsapp');
     const tg = require('./telegram');
@@ -203,8 +220,17 @@ function statusPayload() {
         targets: dest.targets,
         queue: { ...queue.summary().counts, waiting: queue.getDeliverableJobs().length },
         sending: !!b.isSending,
+        progress: b.progress || null,
         lastRun: b.lastRun || null,
-        schedule: { enabled: !!(cfg.schedule && cfg.schedule.enabled), sendWindowStart: cfg.schedule && cfg.schedule.sendWindowStart, sendWindowEnd: cfg.schedule && cfg.schedule.sendWindowEnd, timezone: cfg.timezone || null }
+        schedule: {
+            enabled: !!(cfg.schedule && cfg.schedule.enabled),
+            sendWindowStart: cfg.schedule && cfg.schedule.sendWindowStart,
+            sendWindowEnd: cfg.schedule && cfg.schedule.sendWindowEnd,
+            manualWindowMinutes: (cfg.schedule && cfg.schedule.manualWindowMinutes) || 15,
+            timezone: cfg.timezone || null,
+            // when the next scheduled broadcast will start (null if the schedule is off)
+            nextRunAt: cfg.schedule && cfg.schedule.enabled ? nextRunAt(cfg.schedule.sendWindowStart, cfg.timezone) : null
+        }
     };
 }
 
@@ -249,11 +275,19 @@ function mount(app) {
             }
             if (broadcast.getStatus().isSending) return res.status(409).json({ ok: false, error: 'A broadcast is already running.' });
             const waiting = queue.getDeliverableJobs().length;
+            if (!waiting) {
+                logger.info('📤 Portal asked for an immediate broadcast, but nothing is waiting - not starting one');
+                return res.status(409).json({ ok: false, error: 'Nothing is waiting in the bot queue, so there is nothing to send now. Queue the jobs first (or use Resend for jobs that were already sent).', waiting: 0 });
+            }
             logger.info(`📤 Portal asked for an immediate broadcast (${waiting} job(s) waiting)`);
+            // The admin may choose how fast "send now" goes (minutes to spread the groups over); anything
+            // missing or odd falls back to the bot's own send-now setting.
+            const wm = Number((req.body || {}).window_minutes);
+            const windowMs = Number.isFinite(wm) && wm >= 1 && wm <= 180 ? Math.round(wm * 60 * 1000) : null;
             Promise.resolve()
-                .then(() => broadcast.sendJobsToGroups({ manual: true }))
+                .then(() => broadcast.sendJobsToGroups({ manual: true, ...(windowMs ? { windowMs } : {}) }))
                 .catch(err => logger.error('❌ Portal-triggered send failed', err.message));
-            res.status(202).json({ ok: true, started: true, waiting });
+            res.status(202).json({ ok: true, started: true, waiting, window_minutes: windowMs ? Math.round(windowMs / 60000) : null });
         } catch (err) {
             logger.error('❌ Portal-triggered send failed', err.message);
             res.status(500).json({ ok: false, error: err.message });
@@ -282,8 +316,9 @@ function mount(app) {
             return res.json({ ok: true, action, ...result });
         }
 
-        const result = queue.upsertJobs(jobs);
-        logger.info(`📥 Portal pushed ${jobs.length} job(s): ${result.accepted.length} new, ${result.updated.length} updated, ${result.already_delivered.length} already delivered, ${result.rejected.length} rejected`);
+        const resend = body.resend === true;
+        const result = queue.upsertJobs(jobs, { resend });
+        logger.info(`📥 Portal pushed ${jobs.length} job(s): ${result.accepted.length} new, ${result.updated.length} updated, ${result.already_delivered.length} already delivered, ${result.resent.length} re-queued (admin resend), ${result.rejected.length} rejected`);
         // Already-delivered jobs were just flagged to re-ack; kick the sender so
         // the portal learns their outcome right away instead of at the next tick.
         try { require('./portalSync').kick(); } catch (_) { /* optional */ }
@@ -292,6 +327,7 @@ function mount(app) {
 }
 
 module.exports = {
+    nextRunAt,
     mount,
     getSecret,
     secretSource,

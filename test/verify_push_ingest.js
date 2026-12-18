@@ -199,6 +199,23 @@ const J = (n) => ({ job_id: `ACM-E0001-000${n}`, title: `Role ${n}`, company_nam
     ok(Date.now() - t0 < 3000, 'send-now answers immediately (never blocks the portal for a whole broadcast)');
     ok(r.status === 409 && b.ok === false && /WhatsApp is not connected/i.test(b.error), 'send-now: refuses with a clear reason when WhatsApp is not linked');
 
+    console.log('\n5) Admin "Resend" (explicit resend:true only)');
+    r = await push({ jobs: [{ job_id: 'DONE-E0001-0001', title: 'Already out' }] });
+    b = await r.json();
+    ok(b.already_delivered.includes('DONE-E0001-0001') && !(b.resent || []).length, 'a plain push still never re-queues a delivered job');
+    r = await push({ resend: true, jobs: [{ job_id: 'DONE-E0001-0001', title: 'Already out (again)' }] });
+    b = await r.json();
+    ok(r.status === 200 && b.resent.includes('DONE-E0001-0001') && !b.already_delivered.length, 'resend:true puts a delivered job back in the queue');
+    const qj = await (await fetch(`${B}/api/queue`, { headers: H })).json();
+    const rj = qj.jobs.find(j => j.job_id === 'DONE-E0001-0001');
+    ok(rj && rj.state === 'pending' && rj.groupsSent === 0 && rj.resendCount === 1, 'the dashboard queue shows it waiting again, 0 groups sent, resend count 1');
+    r = await push({ resend: true, jobs: [{ job_id: 'DONE-E0001-0001', title: 'Already out (again)' }] });
+    b = await r.json();
+    ok(!b.resent.length && b.updated.includes('DONE-E0001-0001'), 'resending a job that is already waiting does not queue a second copy');
+    r = await push({ resend: 'true', jobs: [{ job_id: 'ZZ-E0001-0009', title: 'new' }] });
+    b = await r.json();
+    ok(b.accepted.includes('ZZ-E0001-0009') && !b.resent.length, 'only a boolean true counts as resend');
+
     await stopChild(child);
     portal.server.close();
     fs.rmSync(dir, { recursive: true, force: true });

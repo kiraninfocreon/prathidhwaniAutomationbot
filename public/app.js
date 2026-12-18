@@ -286,6 +286,7 @@
     // ---------- state polling ----------
     let lastWaReady = false;
     let pollTimer = null;
+    let watchingSendNow = false;     // this page started a broadcast and is following it
 
     function schedulePoll(wa) {
         clearTimeout(pollTimer);
@@ -306,6 +307,7 @@
             renderWhatsApp(wa);
 
             wrap.classList.toggle('sending', s.broadcast.isSending);
+            renderSendNow(s.broadcast);
             renderAdminSummaryStatus(s.broadcast);
 
             $('#statLastRun').textContent = s.broadcast.lastRun
@@ -457,6 +459,7 @@
         $('#cfgWindowStart').value = c.schedule.sendWindowStart;
         $('#cfgWindowEnd').value = c.schedule.sendWindowEnd;
         $('#cfgMinGap').value = c.schedule.minGapSeconds;
+        $('#cfgManualWindow').value = c.schedule.manualWindowMinutes || 15;
         $('#cfgAdminDelayMin').value = c.schedule.adminSummaryDelayMinMinutes;
         $('#cfgAdminDelayMax').value = c.schedule.adminSummaryDelayMaxMinutes;
         setToggle($('#toggleSchedEnabled'), c.schedule.enabled);
@@ -559,6 +562,7 @@
                         sendWindowStart: $('#cfgWindowStart').value,
                         sendWindowEnd: $('#cfgWindowEnd').value,
                         minGapSeconds: Number($('#cfgMinGap').value) || 8,
+                        manualWindowMinutes: Number($('#cfgManualWindow').value) || 15,
                         adminSummaryDelayMinMinutes: Number($('#cfgAdminDelayMin').value) || 0,
                         adminSummaryDelayMaxMinutes: Number($('#cfgAdminDelayMax').value) || 0
                     }
@@ -568,25 +572,53 @@
         } catch (err) { toast(err.message, true); }
     });
 
+    // The bot answers at once and keeps broadcasting in the background; pollState() shows the live progress
+    // and the final result, so this button can never get stuck on "Sending…".
     $('#btnSendNow').addEventListener('click', async () => {
         $('#btnSendNow').disabled = true;
-        $('#sendNowResult').textContent = 'Sending…';
+        $('#sendNowResult').textContent = 'Starting…';
         try {
             const result = await api('/api/send-now', { method: 'POST' });
-            if (result.status === 'sent') {
-                $('#sendNowResult').textContent = `Sent to ${result.sentCount}/${result.total} groups`;
-                toast('Broadcast sent');
+            if (result.started) {
+                watchingSendNow = true;
+                $('#sendNowResult').textContent = `Started — ${result.waiting} job(s) are being posted…`;
+                toast('Broadcast started');
+                pollState();
             } else {
-                $('#sendNowResult').textContent = result.status.replace(/_/g, ' ');
-                toast(result.status.replace(/_/g, ' '), true);
+                $('#sendNowResult').textContent = result.status === 'no_jobs_skipped' ? 'Nothing is queued, so nothing was sent' : result.status.replace(/_/g, ' ');
+                toast($('#sendNowResult').textContent, true);
+                $('#btnSendNow').disabled = false;
             }
         } catch (err) {
             toast(err.message, true);
-            $('#sendNowResult').textContent = 'Failed';
-        } finally {
+            $('#sendNowResult').textContent = 'Failed: ' + err.message;
             $('#btnSendNow').disabled = false;
         }
     });
+
+    // Called on every state poll: live progress while a broadcast runs, final line when it ends.
+    function renderSendNow(b) {
+        const btn = $('#btnSendNow'), out = $('#sendNowResult');
+        if (!btn || !out) return;
+        if (b.isSending) {
+            btn.disabled = true;
+            const p = b.progress;
+            if (p && p.groupsTotal) {
+                const left = p.endsAt ? Math.max(0, Math.round((new Date(p.endsAt) - Date.now()) / 60000)) : null;
+                out.textContent = `Sending… ${p.groupsDone} of ${p.groupsTotal} groups done` + (left ? ` · about ${left} min left` : '');
+            } else { out.textContent = 'Sending…'; }
+            return;
+        }
+        btn.disabled = false;
+        if (watchingSendNow) {
+            watchingSendNow = false;
+            const r = b.lastRun;
+            out.textContent = r && !r.skippedNoJobs
+                ? `Done — posted to ${r.groupsMessaged} group(s)` + ((r.errors || []).length ? `, ${(r.errors || []).length} problem(s) (see Logs)` : '')
+                : 'Finished';
+            toast('Broadcast finished');
+        }
+    }
 
     // ---------- job queue (portal push) ----------
     const STATE_LABEL = { pending: 'Waiting', in_progress: 'Sending', delivered: 'Delivered', partial: 'Partly delivered', failed: 'Failed', withdrawn: 'Withdrawn' };

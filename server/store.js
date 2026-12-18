@@ -94,6 +94,9 @@ const DEFAULT_CONFIG = {
         sendWindowStart: '10:05',
         sendWindowEnd: '10:30',
         minGapSeconds: 8,
+        // "Send now" from the portal/dashboard spreads the groups over this many minutes
+        // (it used to be a fixed 60, which made "now" take an hour).
+        manualWindowMinutes: 15,
         adminSummaryDelayMinMinutes: 5,
         adminSummaryDelayMaxMinutes: 30
     },
@@ -270,6 +273,7 @@ function validateConfigPatch(patch) {
                             sc[k] = v[k];
                             break;
                         case 'minGapSeconds': sc.minGapSeconds = int(v[k], 'Minimum gap', 1, 600); break;
+                        case 'manualWindowMinutes': sc.manualWindowMinutes = int(v[k], 'Send-now spread (minutes)', 1, 180); break;
                         case 'adminSummaryDelayMinMinutes': sc[k] = int(v[k], 'Admin summary delay (min)', 0, 240); break;
                         case 'adminSummaryDelayMaxMinutes': sc[k] = int(v[k], 'Admin summary delay (max)', 0, 240); break;
                         default: fail(`Unknown schedule field "${k}"`);

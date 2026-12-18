@@ -191,6 +191,14 @@ and shown in the dashboard's **Job Queue** tab.
   (learned from the push, or set in the Job Queue tab). Reports are retried with backoff until acknowledged.
 - Jobs the portal closes are withdrawn before broadcast; jobs undelivered after 3 days expire as failed.
 
+## Send now (dashboard or portal) - behaviour since Dec 2026
+
+- **Send now** answers at once and runs in the background; the dashboard shows "X of Y groups done, about N min left" and a final "Done".
+- Setting **"Send now" spread over (minutes)** (default 15, allowed 1-180) controls how fast a manual broadcast posts to the groups. The scheduled daily run still uses its own send window. The portal can pick a spread per send.
+- Send now with an empty queue returns 409 ("Nothing is waiting...") instead of running; use **Resend** from the portal for jobs already delivered.
+- A second trigger while one is running is refused (409) - it no longer gets stuck behind a no-jobs run.
+- Admin numbers that WhatsApp rejects (`bad-request`) are reported once and not retried for minutes. Admin numbers must be saved as digits with the country code (for example 91XXXXXXXXXX).
+
 ## Dashboard login
 
 Default login is **`admin` / `admin123`**. Override with `DASHBOARD_USER` and

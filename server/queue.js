@@ -137,9 +137,15 @@ function isFinishedState(state) {
 // Adds new jobs / refreshes the text of jobs that are still waiting.
 // Idempotent: the portal may retry a push; a job that was already delivered is
 // reported back as such and is NEVER queued for sending again.
-function upsertJobs(rawJobs) {
+//
+// `opts.resend` (set ONLY by an admin's explicit "Resend" in the portal): a job
+// that already finished is put back in the queue with a fresh destination
+// ledger so it goes out to every enabled destination once more. A job that is
+// still waiting is not duplicated - resending it twice is the same as once.
+function upsertJobs(rawJobs, opts = {}) {
     const q = load();
-    const result = { accepted: [], updated: [], already_delivered: [], rejected: [] };
+    const resend = opts && opts.resend === true;
+    const result = { accepted: [], updated: [], already_delivered: [], rejected: [], resent: [] };
     for (const raw of rawJobs) {
         const norm = normalizeJob(raw);
         if (!norm) {
@@ -148,6 +154,19 @@ function upsertJobs(rawJobs) {
         }
         const existing = q.jobs[norm.job_id];
         if (existing) {
+            if (resend && (isFinishedState(computeState(existing)) || isFinishedState(existing.state))) {
+                Object.assign(existing, norm);
+                existing.state = 'pending';
+                existing.targets = {};
+                existing.expired = false;
+                existing.withdrawnAt = null;
+                existing.deliveredAt = null;
+                existing.resendCount = (existing.resendCount || 0) + 1;
+                existing.lastResendAt = nowIso();
+                existing.ack = { needed: false, attempts: 0, lastError: null, ackedAt: null, lastStatus: null };
+                result.resent.push(norm.job_id);
+                continue;
+            }
             if (existing.state === 'delivered' || existing.state === 'partial' || existing.state === 'failed') {
                 // Finished (or exhausted): never re-broadcast, just report it.
                 result.already_delivered.push(norm.job_id);
@@ -395,6 +414,7 @@ function publicJob(job) {
         location: job.location,
         receivedAt: job.receivedAt,
         deliveredAt: job.deliveredAt,
+        resendCount: job.resendCount || 0,
         state: computeState(job),
         groupsTotal: targets.length,
         groupsSent: targets.filter(t => t.status === 'sent').length,

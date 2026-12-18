@@ -472,6 +472,11 @@
                         <input type="number" id="cfgMinGap" min="1" />
                     </div>
                     <div>
+                        <label>"Send now" spread over (minutes)</label>
+                        <input type="number" id="cfgManualWindow" min="1" max="180" />
+                        <p class="help-text">When you press Send now (here or from the portal), the groups are posted spread over this many minutes. Shorter = faster, but sending to many groups very quickly can get a WhatsApp number restricted.</p>
+                    </div>
+                    <div>
                         <label>Admin summary delay — min (minutes)</label>
                         <input type="number" id="cfgAdminDelayMin" min="0" />
                     </div>

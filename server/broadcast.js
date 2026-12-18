@@ -24,6 +24,7 @@ const { buildMessages } = require('./jobs');
 let previewMessage = '';
 let previewJobs = [];
 let isSending = false;
+let progress = null;            // live numbers while a broadcast runs: { startedAt, jobs, groupsTotal, groupsDone, endsAt, manual }
 // Seeded from disk (not just `null`) so a process restart doesn't blank the
 // dashboard's "last broadcast" card back to "nothing yet" — see
 // store.getLastRun()/saveLastRun() and resumePendingAdminSummary() below.
@@ -126,6 +127,7 @@ function getCached() {
 function getStatus() {
     return {
         isSending,
+        progress: progress ? { ...progress } : null,
         lastRun,
         jobsCached: queue.getDeliverableJobs().length,
         previewReady: !!previewMessage,
@@ -203,6 +205,11 @@ const ADMIN_RETRY_DELAY_MS = 5 * 60 * 1000;
 const ADMIN_RETRY_MAX_ATTEMPTS = 2;
 const adminRetryAttempts = new Map(); // phone -> late-retry passes so far
 
+// Errors that mean "WhatsApp said no to this recipient", not "the connection hiccuped".
+function isPermanentSendError(err) {
+    return /bad-request|item-not-found|not-acceptable|forbidden/i.test(String((err && err.message) || err || ''));
+}
+
 function scheduleAdminRetry(phones, message) {
     const eligible = phones.filter(p => (adminRetryAttempts.get(p) || 0) < ADMIN_RETRY_MAX_ATTEMPTS);
     if (!eligible.length) return;
@@ -235,6 +242,7 @@ async function sendToAdmins(message) {
 
     const succeeded = [];
     const failed = [];
+    const retryable = [];      // failed for a reason that can pass (connection blip) - worth a late retry
 
     for (const admin of config.admins) {
         const id = wa.normalizeAdminId(admin);
@@ -251,18 +259,26 @@ async function sendToAdmins(message) {
                 adminRetryAttempts.delete(admin);
                 sent = true;
             } catch (err) {
+                // WhatsApp itself refused this recipient (wrong/unregistered number, not a chat it can open).
+                // Trying again in 20s will not change that, so do not stall on it.
+                if (isPermanentSendError(err)) {
+                    logger.error(`❌ WhatsApp refused admin ${admin} (${err.message}). Check the number is a WhatsApp number saved with its country code (digits only). Not retrying.`);
+                    failed.push(admin);
+                    break;
+                }
                 if (attempt < MAX_ATTEMPTS) {
                     logger.warn(`⏳ Admin summary to ${admin} failed (attempt ${attempt}/${MAX_ATTEMPTS}: ${err.message}) — retrying in 20s`);
                     await sleepMs(20000);
                 } else {
                     logger.error(`❌ Failed to message admin ${admin} after ${MAX_ATTEMPTS} attempts`, err.message);
                     failed.push(admin);
+                    retryable.push(admin);
                 }
             }
         }
     }
 
-    if (failed.length) scheduleAdminRetry(failed, message);
+    if (retryable.length) scheduleAdminRetry(retryable, message);
 
     return { sentAt: new Date().toISOString(), succeeded, failed };
 }
@@ -417,28 +433,30 @@ async function sendJobsToGroups({ manual = false, retry = false, windowMs: windo
     // deliberate decision to stay quiet rather than looking like it failed.
     if (!pending.length) {
         if (retry) return { status: 'nothing_to_retry' };
-        logger.warn('⚠️ No jobs queued — skipping the group/channel broadcast entirely and notifying admins only');
-        isSending = true;
         const startedAt = new Date().toISOString();
-        try {
-            lastRun = {
-                startedAt,
-                finishedAt: new Date().toISOString(),
-                groupsMessaged: 0,
-                telegramGroupsMessaged: 0,
-                totalJobs: 0,
-                skippedNoJobs: true,
-                errors: []
-            };
-            store.saveLastRun(lastRun);
-
-            const noJobsMessage = buildNoJobsAdminMessage(config);
-            lastAdminSummary = await sendToAdmins(noJobsMessage);
-            nextAdminSummaryAt = null;
-            store.clearPendingAdminSummary();
-        } finally {
-            isSending = false;
+        lastRun = {
+            startedAt,
+            finishedAt: new Date().toISOString(),
+            groupsMessaged: 0,
+            telegramGroupsMessaged: 0,
+            totalJobs: 0,
+            skippedNoJobs: true,
+            errors: []
+        };
+        // An admin who pressed "send now" in the portal already got the answer there ("nothing is waiting"),
+        // so only the scheduled daily run tells the admin numbers that it stayed quiet.
+        if (manual) {
+            logger.warn('⚠️ Manual send asked for, but no jobs are queued — nothing to send');
+            return { status: 'no_jobs_skipped', sentCount: 0, telegramSentCount: 0, total: 0, errors: [] };
         }
+        logger.warn('⚠️ No jobs queued — skipping the group/channel broadcast entirely and notifying admins only');
+        store.saveLastRun(lastRun);
+        // The admin notice can take minutes when WhatsApp is slow. It runs in the background so the
+        // broadcast lock is never held for it - a send started right after must not be refused.
+        const noJobsMessage = buildNoJobsAdminMessage(config);
+        sendToAdmins(noJobsMessage)
+            .then((r) => { lastAdminSummary = r; nextAdminSummaryAt = null; store.clearPendingAdminSummary(); })
+            .catch((err) => logger.error('❌ Could not notify admins that no jobs were queued', err.message));
         return { status: 'no_jobs_skipped', sentCount: 0, telegramSentCount: 0, total: 0, errors: [] };
     }
 
@@ -468,8 +486,11 @@ async function sendJobsToGroups({ manual = false, retry = false, windowMs: windo
     // timeout, anything unexpected) — otherwise one hung send would silently
     // skip every future scheduled broadcast until the process was restarted.
     try {
+        // Scheduled run: the configured window. "Send now": the (short) send-now spread, 15 min unless set.
+        // The retry pass of a partly failed broadcast stays quick.
+        const manualMinutes = Math.min(180, Math.max(1, Number(config.schedule.manualWindowMinutes) || 15));
         const windowMinutes = (manual || retry)
-            ? (retry ? 2 : 60)
+            ? (retry ? 2 : manualMinutes)
             : Math.max(1, minutesBetween(config.schedule.sendWindowStart, config.schedule.sendWindowEnd));
         const windowMs = windowMsOverride != null ? windowMsOverride : (retry ? pacing.retryWindowMs : windowMinutes * 60 * 1000);
         const minGapMs = (config.schedule.minGapSeconds || 8) * 1000;
@@ -483,6 +504,7 @@ async function sendJobsToGroups({ manual = false, retry = false, windowMs: windo
 
         // Randomised order so the same group isn't always first.
         const order = sendable.map((t, i) => ({ t, i })).sort(() => Math.random() - 0.5).map(x => x.t);
+        progress = { startedAt, manual: !!manual, retry: !!retry, jobs: pending.length, groupsTotal: order.length, groupsDone: 0, endsAt: new Date(Date.now() + windowMs).toISOString() };
 
         await new Promise((resolve) => {
             let remaining = order.length;
@@ -504,6 +526,7 @@ async function sendJobsToGroups({ manual = false, retry = false, windowMs: windo
                         logger.error(`❌ Unexpected error delivering to [${target.name}]`, err.message);
                     } finally {
                         remaining--;
+                        if (progress) progress.groupsDone++;
                         if (remaining === 0) resolve();
                     }
                 }, offsetMs);
@@ -602,6 +625,7 @@ async function sendJobsToGroups({ manual = false, retry = false, windowMs: windo
         return { status: 'error', error: err.message };
     } finally {
         isSending = false;
+        progress = null;
     }
 }
 
